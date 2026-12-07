@@ -47,6 +47,7 @@ import { submitAttendanceRequest } from "../store/slices/attendanceTypeSlice";
 import { getStoredLocationData } from "../services/locationStorage";
 import { AttendanceEmployeesModal } from "../../admin/components/dashboard/AttendanceEmployeesModal";
 import { fetchAttendanceStats } from "../../admin/store/slices/attendanceSlice";
+import { normalizeTimezone } from "../utils/normalizeTimezone";
 
 // ─── COLOR PALETTE ──────────────────────────────────────────────────────
 export const COLORS = {
@@ -91,6 +92,54 @@ const formatTime = (minutes) => {
   if (hours === 0) return `${mins}m`;
   if (mins === 0) return `${hours}h`;
   return `${hours}h ${mins}m`;
+};
+
+// Returns the date, time and UTC offset for "now" as seen in a given IANA timezone
+const getZonedNow = (tz, date = new Date()) => {
+  const p = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  })
+    .formatToParts(date)
+    .reduce((acc, part) => ((acc[part.type] = part.value), acc), {});
+
+  const asUTC = Date.UTC(
+    +p.year,
+    +p.month - 1,
+    +p.day,
+    +p.hour,
+    +p.minute,
+    +p.second,
+  );
+  const nowSec = Math.floor(date.getTime() / 1000) * 1000;
+
+  return {
+    dateStr: `${p.year}-${p.month}-${p.day}`,
+    timeStr: `${p.hour}:${p.minute}:${p.second}`,
+    offsetMinutes: Math.round((asUTC - nowSec) / 60000),
+  };
+};
+
+const isValidTimeZone = (tz) => {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const formatOffset = (mins) => {
+  const sign = mins >= 0 ? "+" : "-";
+  const h = String(Math.floor(Math.abs(mins) / 60)).padStart(2, "0");
+  const m = String(Math.abs(mins) % 60).padStart(2, "0");
+  return `${sign}${h}:${m}`;
 };
 
 export const getInitials = (name) => {
@@ -385,7 +434,7 @@ const Dashboard = () => {
       dispatch(fetchProjects());
       dispatch(fetchAssignments());
       dispatch(fetchEmployees());
-      dispatch(fetchAttendanceStats()); 
+      dispatch(fetchAttendanceStats());
     }
   }, [dispatch, showAdminGraphs]);
 
@@ -767,15 +816,15 @@ const Dashboard = () => {
 
   // Admin dashboard calculations
   const { stats: attendanceStats } = useSelector(
-  (state) => state.attendance || { stats: {} }
-);
+    (state) => state.attendance || { stats: {} },
+  );
 
-const totalEmployees =
-  attendanceStats?.totalEmployees ??
-  attendanceStats?.total_employees ??
-  attendanceStats?.totalActiveEmployees ??
-  employees?.length ??
-  0;
+  const totalEmployees =
+    attendanceStats?.totalEmployees ??
+    attendanceStats?.total_employees ??
+    attendanceStats?.totalActiveEmployees ??
+    employees?.length ??
+    0;
   const activeProjects = allProjects.filter(
     (p) => p.status === "Active",
   ).length;
@@ -793,9 +842,9 @@ const totalEmployees =
     totalEmployees > 0 ? Math.round((totalPresent / totalEmployees) * 100) : 0;
 
   const todayStatus = charts?.today_status || {};
- const punchedInToday = adminStats?.today?.punched_in || 0;
+  const punchedInToday = adminStats?.today?.punched_in || 0;
   const lateArrivals = adminStats?.today?.late || 0;
-const absentToday = adminStats?.today?.absent || 0;
+  const absentToday = adminStats?.today?.absent || 0;
 
   const projectStats = charts?.project_stats || {};
   const totalProjects = projectStats.total_projects || allProjects.length;
@@ -937,11 +986,25 @@ const absentToday = adminStats?.today?.absent || 0;
 
   const missedPunchIns = getMissedPunchIns();
 
-  // Handle Send Missed Punch Request
-  const handleSendMissedPunchRequest = (date) => {
-    setSelectedMissedDate(date);
-    setShowMissedPunchModal(true);
-  };
+  const normalizeDate = (d) => {
+  if (!d) return "";
+  const parsed = new Date(d);
+  if (!isNaN(parsed.getTime())) return parsed.toISOString().split("T")[0];
+  // try DD/MM/YYYY
+  const parts = String(d).split("/");
+  if (parts.length === 3) {
+    const iso = new Date(`${parts[2]}-${parts[1]}-${parts[0]}`);
+    if (!isNaN(iso.getTime())) return iso.toISOString().split("T")[0];
+  }
+  return "";
+};
+
+const handleSendMissedPunchRequest = (date) => {
+  const normalized = normalizeDate(date);
+  if (!normalized) { showToastMessage("Invalid date", "error"); return; }
+  setSelectedMissedDate(normalized);
+  setShowMissedPunchModal(true);
+};
 
   const handleMissedPunchModalClose = () => {
     setShowMissedPunchModal(false);
@@ -990,66 +1053,30 @@ const absentToday = adminStats?.today?.absent || 0;
         ? scheduledMatch[1]
         : "09:00 AM";
 
-      // Get current date and time
       const now = new Date();
-      const today = now.toISOString().split("T")[0];
-      const currentTime = now.toTimeString().slice(0, 8); // HH:MM:SS format
 
-      // ✅ CRITICAL FIX: Use the timezone from location data
-      // The timezone_offset_minutes should already be in the location data
-      let tzOffsetMinutes = locationData.timezone_offset_minutes;
+      const rawTz = locationData.timezone;
+      const tz =
+        rawTz && isValidTimeZone(rawTz) ? normalizeTimezone(rawTz) : null;
 
-      // If not available, try to get it from the timezone string
-      if (!tzOffsetMinutes && locationData.timezone) {
-        // Parse timezone like "Asia/Kolkata" or "+05:30"
-        if (
-          locationData.timezone.startsWith("+") ||
-          locationData.timezone.startsWith("-")
-        ) {
-          // Parse offset string like "+05:30"
-          const match = locationData.timezone.match(/([+-])(\d{2}):(\d{2})/);
-          if (match) {
-            const sign = match[1] === "+" ? 1 : -1;
-            const hours = parseInt(match[2]);
-            const minutes = parseInt(match[3]);
-            tzOffsetMinutes = sign * (hours * 60 + minutes);
-          }
-        } else {
-          // For named timezone like "Asia/Kolkata", calculate offset
-          const dateInTz = new Date().toLocaleString("en-US", {
-            timeZone: locationData.timezone,
-          });
-          const dateInUTC = new Date().toLocaleString("en-US", {
-            timeZone: "UTC",
-          });
-          const offsetMs =
-            new Date(dateInTz).getTime() - new Date(dateInUTC).getTime();
-          tzOffsetMinutes = Math.round(offsetMs / 60000);
-        }
+      let today, currentTime, tzOffsetMinutes;
+
+      if (tz) {
+        const z = getZonedNow(tz, now);
+        today = z.dateStr;
+        currentTime = z.timeStr;
+        tzOffsetMinutes = z.offsetMinutes;
+      } else {
+        // No IANA zone: use the offset we were given, else the device's
+        tzOffsetMinutes =
+          locationData.timezone_offset_minutes ?? -now.getTimezoneOffset();
+        const shifted = new Date(now.getTime() + tzOffsetMinutes * 60000);
+        today = shifted.toISOString().slice(0, 10);
+        currentTime = shifted.toISOString().slice(11, 19);
       }
 
-      // If still no offset, use India timezone (UTC+5:30) as fallback
-      if (!tzOffsetMinutes) {
-        // Check if user is in India timezone
-        const userTimezone =
-          locationData.timezone ||
-          Intl.DateTimeFormat().resolvedOptions().timeZone;
-        if (userTimezone === "Asia/Kolkata" || userTimezone === "IST") {
-          tzOffsetMinutes = 330; // UTC+5:30 in minutes
-        } else {
-          // Default to browser's timezone offset
-          tzOffsetMinutes = -now.getTimezoneOffset();
-        }
-      }
-
-      // Format the offset
-      const offsetHours = Math.floor(Math.abs(tzOffsetMinutes) / 60);
-      const offsetMins = Math.abs(tzOffsetMinutes) % 60;
-      const offsetSign = tzOffsetMinutes >= 0 ? "+" : "-";
-      const offsetStr = `${offsetSign}${String(offsetHours).padStart(2, "0")}:${String(offsetMins).padStart(2, "0")}`;
-
-      // Create full datetime string with timezone
-      const requestDateTime = `${today}T${currentTime}+05:30`;
+      const offsetStr = formatOffset(tzOffsetMinutes);
+      const requestDateTime = `${today}T${currentTime}${offsetStr}`; // e.g. 2026-10-15T09:48:00+04:00
 
       console.log(
         "📍 Timezone offset:",
@@ -1620,10 +1647,11 @@ const absentToday = adminStats?.today?.absent || 0;
           </div>
 
           {/* ─── ROW 3.5: Project Time & Cost Chart ─────────────────────────── */}
-          <div className="section-label text-[10px] font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500 mt-4 mb-2">
+          {/* ─── ROW 3.5: Project Time & Cost Chart ─────────────────────────── */}
+          <div className="section-label text-[10px] font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500 mt-4 mb-2 px-1">
             Project Time & Cost Analysis
           </div>
-          <div className="mb-4">
+          <div className="mb-4 overflow-hidden">
             <ProjectTimeCostChart
               data={timeCostData}
               onBarClick={handleProjectTimeCostClick}
